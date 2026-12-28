@@ -63,6 +63,51 @@ func TestTheShapesSVGAndTheSchemaBothHave(t *testing.T) {
 	}
 }
 
+func TestSVGRectanglePathMatchesRect(t *testing.T) {
+	for _, test := range []struct{ name, d, rects string }{
+		{"one pixel", "M8 8h1v1h-1z", `<rect x="8" y="8" width="1" height="1"/>`},
+		{"implicit close", "M8 8 10 8 10 11 8 11", `<rect x="8" y="8" width="2" height="3"/>`},
+		{"reversed", "M11 10V8H8V10H11Z", `<rect x="8" y="8" width="3" height="2"/>`},
+		{"adjacent", "M8 8h2v3h-2zM10 8h1v2h-1z",
+			`<rect x="8" y="8" width="2" height="3"/><rect x="10" y="8" width="1" height="2"/>`},
+	} {
+		for _, ink := range []string{"red", "black"} {
+			t.Run(test.name+"/"+ink, func(t *testing.T) {
+				group := `<g fill="` + ink + `">`
+				_, path := drawing(t, group+`<path d="`+test.d+`"/></g>`)
+				_, rects := drawing(t, group+test.rects+`</g>`)
+				if !samePixels(frameOf(t, path), frameOf(t, rects)) {
+					t.Fatalf("path %q and its equivalent rectangles differ", test.d)
+				}
+			})
+		}
+	}
+}
+
+// The generic path rasterizer includes edges and applies even-odd filling
+// across contours. Boxes cannot replace a path that relies on either.
+func TestSVGPathsKeepTheirBoundariesAndHoles(t *testing.T) {
+	for _, test := range []struct {
+		name, content string
+		x, y          int
+		want          display.Ink
+	}{
+		{"hole", `<path d="M4 4h4v4h-4zM2 2h8v8h-8z"/>`, 6, 6, display.InkWhite},
+		{"overlap", `<path d="M2 2h8v8h-8zM6 2h8v8h-8z"/>`, 8, 6, display.InkWhite},
+		{"mixed contours", `<path d="M2 2h8v8h-8zM15 2l5 5h-5z"/>`, 10, 6, display.InkBlack},
+		{"slanted edge", `<path d="M2 2L10 2.4V10H2z"/>`, 10, 6, display.InkBlack},
+		{"curve", `<path d="M2 2Q6 2 10 2V10H2z"/>`, 10, 6, display.InkBlack},
+		{"stroke", `<path d="M2 2h8v8h-8z" stroke="red"/>`, 10, 6, display.InkRed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, page := drawing(t, test.content)
+			if got, _ := frameOf(t, page).InkAt(test.x, test.y); got != test.want {
+				t.Errorf("pixel (%d,%d) = %v, want %v", test.x, test.y, got, test.want)
+			}
+		})
+	}
+}
+
 // A viewport clips. A shape hanging off the edge of one is cut by it rather
 // than drawn over whatever the page put beside it.
 func TestADrawingIsAnAbsoluteBoxThatClips(t *testing.T) {
@@ -219,7 +264,8 @@ func TestADashInADrawing(t *testing.T) {
 func pathOf(t *testing.T, data string) ([]command, []Warning) {
 	t.Helper()
 	c := &compiler{}
-	return c.parsePathData(data, rootFrame(), "d"), c.warnings
+	commands, _ := c.parsePathData(data, rootFrame(), "d")
+	return commands, c.warnings
 }
 
 // The letters, each in both cases, and what each one leaves out.

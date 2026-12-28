@@ -2,6 +2,11 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +45,65 @@ func TestRenderAndMeasureTakeAPageAsWellAsAScene(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "text") {
 		t.Errorf("measure said nothing about the page's nodes: %s", stdout.String())
+	}
+}
+
+// A dithered SVG can pack all the pixels of each ink into one path. Check
+// the decoded panel preview, including the white space around each patch.
+func TestRenderSVGPixelCheckerboards(t *testing.T) {
+	white := color.RGBA{255, 255, 255, 255}
+	black := color.RGBA{0, 0, 0, 255}
+	red := color.RGBA{255, 0, 0, 255}
+	want := image.NewRGBA(image.Rect(0, 0, 296, 128))
+	draw.Draw(want, want.Bounds(), image.White, image.Point{}, draw.Src)
+	var blacks, reds strings.Builder
+	for row, size := range []int{1, 2, 4} {
+		for col, pair := range [][2]color.RGBA{{red, black}, {red, white}, {black, white}} {
+			for y := range 32 {
+				for x := range 32 {
+					px, py := 8+40*col+x, 8+40*row+y
+					ink := pair[(x/size+y/size)%2]
+					want.SetRGBA(px, py, ink)
+					switch ink {
+					case black:
+						fmt.Fprintf(&blacks, "M%d %dh1v1h-1z", px, py)
+					case red:
+						fmt.Fprintf(&reds, "M%d %dh1v1h-1z", px, py)
+					}
+				}
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	page, preview := filepath.Join(dir, "page.html"), filepath.Join(dir, "page.png")
+	write(t, page, `<body style="margin:0;padding:0;background:white">
+		<svg width="296" height="128" viewBox="0 0 296 128" shape-rendering="crispEdges">
+		<rect width="296" height="128" fill="white"/>
+		<path fill="black" d="`+blacks.String()+`"/><path fill="red" d="`+reds.String()+`"/>
+		</svg></body>`)
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"render", "-panel", "gicisky:0x0033", "-o", preview, page}, &stdout, &stderr); code != 0 {
+		t.Fatalf("render code = %d, stderr = %s", code, stderr.String())
+	}
+	file, err := os.Open(preview)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	got, err := png.Decode(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Bounds() != want.Bounds() {
+		t.Fatalf("preview bounds = %v, want %v", got.Bounds(), want.Bounds())
+	}
+	for y := range want.Bounds().Dy() {
+		for x := range want.Bounds().Dx() {
+			if pixel := color.RGBAModel.Convert(got.At(x, y)); pixel != want.RGBAAt(x, y) {
+				t.Fatalf("pixel (%d,%d) = %v, want %v", x, y, pixel, want.RGBAAt(x, y))
+			}
+		}
 	}
 }
 

@@ -525,13 +525,26 @@ func (c *compiler) svgShape(node *html.Node, box rect, inherited svgPaint, curre
 			c.warn(path, "unsupported-declaration", "a path with no d draws nothing")
 			return placed{}, false
 		}
-		commands := c.parsePathData(data, frame, path)
+		commands, onGrid := c.parsePathData(data, frame, path)
 		if len(commands) == 0 {
 			return placed{}, false
 		}
 		shape := &emitted{Type: "path", Commands: commands, Fill: paint.fill, Stroke: paint.edge()}
 		if !c.painted(shape, paint, path) {
 			return placed{}, false
+		}
+		if onGrid && shape.Stroke == nil {
+			if rectangles := pathRectangles(commands); len(rectangles) > 0 {
+				fill := &emitted{Type: "rectangle", Fill: paint.fill}
+				children := make([]placed, len(rectangles))
+				for i, r := range rectangles {
+					children[i] = placed{Bounds: rect{X: r.Min.X, Y: r.Min.Y, Width: r.Dx(), Height: r.Dy()}, Node: fill}
+				}
+				if len(children) == 1 {
+					return children[0], true
+				}
+				return placed{Bounds: box, Node: &emitted{Type: "absolute", Children: children}}, true
+			}
 		}
 		return placed{Bounds: box, Node: shape}, true
 	}
@@ -665,7 +678,7 @@ func (c *compiler) tiled(node *html.Node, box rect, frame svgFrame, tile *emitte
 			c.warn(path, "unsupported-declaration", "a path with no d draws nothing")
 			return placed{}, false
 		}
-		commands := c.parsePathData(data, frame, path)
+		commands, _ := c.parsePathData(data, frame, path)
 		if len(commands) == 0 {
 			return placed{}, false
 		}
@@ -1319,7 +1332,7 @@ func (c *compiler) clipNode(defined *html.Node, frame svgFrame, path string) *em
 		}
 		return &emitted{Type: "clipShape", Shape: &shape{Kind: "polygon", Points: points}}
 	case "path":
-		commands := c.parsePathData(strings.TrimSpace(attribute(only, "d")), inner, path)
+		commands, _ := c.parsePathData(strings.TrimSpace(attribute(only, "d")), inner, path)
 		if len(commands) == 0 {
 			return nil
 		}

@@ -1,8 +1,11 @@
 package markup
 
 import (
+	"cmp"
 	"fmt"
+	"image"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -46,14 +49,17 @@ type pathPen struct {
 	lastWasQuad  bool
 }
 
-// parsePathData reads a d attribute into the commands that draw it.
+// parsePathData reads a d attribute into the commands that draw it. It also
+// reports whether the endpoints were on the pixel grid before rounding, so
+// e.g. a slight slant cannot turn into a rectangle just by rounding.
 //
 // It reports rather than fails: a path with something unreadable in it draws
 // as far as it got, which on a panel is a partial picture instead of none.
-func (c *compiler) parsePathData(data string, frame svgFrame, path string) []command {
+func (c *compiler) parsePathData(data string, frame svgFrame, path string) ([]command, bool) {
 	scanner := &pathScanner{source: data}
 	var commands []command
 	var pen pathPen
+	onGrid := true
 	letter := byte(0)
 	for {
 		next, ok := scanner.command()
@@ -63,6 +69,7 @@ func (c *compiler) parsePathData(data string, frame svgFrame, path string) []com
 			// a picture that stops early for no reason anybody can see.
 			if scanner.failed != "" {
 				c.warn(path, "unsupported-declaration", fmt.Sprintf("d: %s", scanner.failed))
+				return commands, false
 			}
 			break
 		}
@@ -70,7 +77,7 @@ func (c *compiler) parsePathData(data string, frame svgFrame, path string) []com
 			letter = next
 		} else if letter == 0 {
 			c.warn(path, "unsupported-declaration", "a path begins with a number rather than a command")
-			return commands
+			return commands, false
 		} else if letter == 'M' {
 			// A moveto's second pair onwards is a lineto, which is how a
 			// polygon written as a path has one letter and many points.
@@ -81,15 +88,81 @@ func (c *compiler) parsePathData(data string, frame svgFrame, path string) []com
 		emitted, err := c.pathCommand(letter, scanner, &pen, frame, path)
 		if err != "" {
 			c.warn(path, "unsupported-declaration", fmt.Sprintf("d: %s", err))
-			return commands
+			return commands, false
 		}
 		commands = append(commands, emitted...)
+		if onGrid {
+			x, y := frame.place(pen.x, pen.y)
+			onGrid = x == math.Trunc(x) && y == math.Trunc(y)
+		}
 		if scanner.failed != "" {
 			c.warn(path, "unsupported-declaration", fmt.Sprintf("d: %s", scanner.failed))
-			return commands
+			return commands, false
 		}
 	}
-	return commands
+	return commands, onGrid
+}
+
+// pathRectangles recognises a fill made entirely of disjoint rectangles.
+// A path includes its boundary pixels, but SVG rectangles stop just before
+// the right and bottom edges. Drawing the latter as boxes keeps neighbouring
+// pixels separate even when a drawing packs an entire ink into one path.
+func pathRectangles(commands []command) []image.Rectangle {
+	var rectangles []image.Rectangle
+	for len(commands) > 0 {
+		if len(commands) < 4 || commands[0].Op != "move" || commands[1].Op != "line" ||
+			commands[2].Op != "line" || commands[3].Op != "line" {
+			return nil
+		}
+		a, b, c, d := *commands[0].To, *commands[1].To, *commands[2].To, *commands[3].To
+		horizontal := a.Y == b.Y && b.X == c.X && c.Y == d.Y && d.X == a.X
+		vertical := a.X == b.X && b.Y == c.Y && c.X == d.X && d.Y == a.Y
+		if !horizontal && !vertical {
+			return nil
+		}
+		r := image.Rect(a.X.(int), a.Y.(int), c.X.(int), c.Y.(int))
+		if r.Dx() <= 0 || r.Dy() <= 0 {
+			return nil
+		}
+		rectangles = append(rectangles, r)
+		commands = commands[4:]
+		// A fill closes implicitly. Either the last line or Z may be
+		// written out, or both.
+		if len(commands) > 0 && commands[0].Op == "line" && *commands[0].To == a {
+			commands = commands[1:]
+		}
+		if len(commands) > 0 && commands[0].Op == "close" {
+			commands = commands[1:]
+		}
+	}
+
+	// Overlapping contours (including holes) need the path's even-odd
+	// fill. Within a row sorted left to right only neighbours need checking.
+	// A taller rectangle can also reach into later rows.
+	slices.SortFunc(rectangles, func(a, b image.Rectangle) int {
+		return cmp.Or(cmp.Compare(a.Min.Y, b.Min.Y), cmp.Compare(a.Min.X, b.Min.X))
+	})
+	for row := rectangles; len(row) > 0; {
+		end := 1
+		for end < len(row) && row[end].Min.Y == row[0].Min.Y {
+			if row[end].Min.X < row[end-1].Max.X {
+				return nil
+			}
+			end++
+		}
+		for _, r := range row[:end] {
+			for _, next := range row[end:] {
+				if next.Min.Y >= r.Max.Y {
+					break
+				}
+				if r.Overlaps(next) {
+					return nil
+				}
+			}
+		}
+		row = row[end:]
+	}
+	return rectangles
 }
 
 // pathCommand reads the arguments of one command and turns it into the schema's.
